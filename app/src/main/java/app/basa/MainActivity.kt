@@ -12,6 +12,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -40,6 +43,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -70,6 +76,10 @@ private enum class Provider(val label: String, val base: String) {
     Groq("Groq", "https://api.groq.com/openai/v1"), OpenRouter("OpenRouter", "https://openrouter.ai/api/v1")
 }
 private data class Message(val user: Boolean, val text: String)
+private data class OcrWord(val text: String, val left: Int, val top: Int, val right: Int, val bottom: Int)
+private data class OcrLine(val text: String, val left: Int, val top: Int, val right: Int, val bottom: Int, val words: List<OcrWord>) {
+    val height get() = (bottom - top).coerceAtLeast(1)
+}
 
 class MainActivity : ComponentActivity() {
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
@@ -86,18 +96,58 @@ class MainActivity : ComponentActivity() {
     private fun copyUriName(uri: Uri): String = contentResolver.query(uri, null, null, null, null)?.use {
         val i = it.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (it.moveToFirst() && i >= 0) it.getString(i) else "Screenshot"
     } ?: "Screenshot"
-    private fun recognize(uri: Uri, done: (String?, String?) -> Unit) {
+    private fun recognize(uri: Uri, done: (String?, List<OcrLine>, String?) -> Unit) {
         try {
             recognizer.process(InputImage.fromFilePath(this, uri))
-                .addOnSuccessListener { result -> done(result.text, null) }
-                .addOnFailureListener { done(null, it.localizedMessage ?: "Could not read this image") }
-        } catch (e: Exception) { done(null, e.localizedMessage ?: "Could not open this image") }
+                .addOnSuccessListener { result ->
+                    val lines = result.textBlocks.flatMap { it.lines }.mapNotNull { line ->
+                        val box = line.boundingBox ?: return@mapNotNull null
+                        line.text.trim().takeIf { it.isNotEmpty() }?.let { text ->
+                            val words = line.elements.mapNotNull { element ->
+                                element.boundingBox?.let { OcrWord(element.text, it.left, it.top, it.right, it.bottom) }
+                            }
+                            OcrLine(text, box.left, box.top, box.right, box.bottom, words.ifEmpty { listOf(OcrWord(text, box.left, box.top, box.right, box.bottom)) })
+                        }
+                    }.let(::sortReadingOrder)
+                    done(lines.joinToString("\n") { it.text }, lines, null)
+                }
+                .addOnFailureListener { done(null, emptyList(), it.localizedMessage ?: "Could not read this image") }
+        } catch (e: Exception) { done(null, emptyList(), e.localizedMessage ?: "Could not open this image") }
+    }
+}
+
+private fun sortReadingOrder(lines: List<OcrLine>): List<OcrLine> {
+    val rows = mutableListOf<MutableList<OcrLine>>()
+    lines.sortedWith(compareBy<OcrLine> { it.top }.thenBy { it.left }).forEach { line ->
+        val row = rows.lastOrNull { existing ->
+            val top = existing.minOf { it.top }
+            val bottom = existing.maxOf { it.bottom }
+            val overlap = (minOf(bottom, line.bottom) - maxOf(top, line.top)).coerceAtLeast(0)
+            overlap.toFloat() / minOf((bottom - top).coerceAtLeast(1), line.height) >= 0.45f
+        }
+        if (row == null) rows.add(mutableListOf(line)) else row.add(line)
+    }
+    return rows.sortedBy { row -> row.minOf { it.top } }.map { row ->
+        val parts = row.sortedBy { it.left }
+        val words = parts.flatMap { it.words }.sortedBy { it.left }
+        val text = buildString {
+            words.forEachIndexed { index, word ->
+                if (index > 0) {
+                    val previous = words[index - 1]
+                    val punctuation = word.text.firstOrNull() in listOf(',', '.', ';', ':', '!', '?', ')', ']', '}')
+                    val gap = word.left - previous.right
+                    if (!punctuation && gap > 0) append(' ')
+                }
+                append(word.text)
+            }
+        }
+        OcrLine(text, parts.minOf { it.left }, parts.minOf { it.top }, parts.maxOf { it.right }, parts.maxOf { it.bottom }, words)
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BasaApp(sharedUri: Uri?, recognize: (Uri, (String?, String?) -> Unit) -> Unit, uriName: (Uri) -> String) {
+private fun BasaApp(sharedUri: Uri?, recognize: (Uri, (String?, List<OcrLine>, String?) -> Unit) -> Unit, uriName: (Uri) -> String) {
     val activity = LocalContext.current as ComponentActivity
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
@@ -107,6 +157,7 @@ private fun BasaApp(sharedUri: Uri?, recognize: (Uri, (String?, String?) -> Unit
     var imageLabel by remember { mutableStateOf("") }
     var ocr by remember { mutableStateOf("") }
     var scanning by remember { mutableStateOf(false) }
+    var ocrLines by remember { mutableStateOf(emptyList<OcrLine>()) }
     var error by remember { mutableStateOf("") }
     var provider by remember { mutableStateOf(Provider.Groq) }
     var apiKey by remember { mutableStateOf("") }
@@ -117,8 +168,8 @@ private fun BasaApp(sharedUri: Uri?, recognize: (Uri, (String?, String?) -> Unit
     var input by remember { mutableStateOf("") }
     val messages = remember { mutableStateListOf<Message>() }
     fun selectImage(uri: Uri) {
-        image = uri; imageLabel = uriName(uri); ocr = ""; error = ""; messages.clear(); scanning = true
-        recognize(uri) { text, issue -> ocr = text.orEmpty(); error = issue.orEmpty(); scanning = false }
+        image = uri; imageLabel = uriName(uri); ocr = ""; ocrLines = emptyList(); error = ""; messages.clear(); scanning = true
+        recognize(uri) { text, lines, issue -> ocr = text.orEmpty(); ocrLines = lines; error = issue.orEmpty(); scanning = false }
     }
     LaunchedEffect(sharedUri) { sharedUri?.let(::selectImage) }
     LaunchedEffect(Unit) {
@@ -130,7 +181,7 @@ private fun BasaApp(sharedUri: Uri?, recognize: (Uri, (String?, String?) -> Unit
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { it?.let(::selectImage) }
     val colors = if (dark) darkColorScheme(primary = Color(0xFF8DD4B8), background = Color(0xFF111B17), surface = Color(0xFF1B2722), onBackground = Color(0xFFE2E8E3), onSurface = Color(0xFFE2E8E3)) else lightColorScheme(primary = green, background = canvas, surface = Color.White, onBackground = ink, onSurface = ink)
     MaterialTheme(colorScheme = colors) {
-        Scaffold(containerColor = colors.background, topBar = {
+        Scaffold(containerColor = colors.background, topBar = if (page == "home") ({ }) else ({
             TopAppBar(navigationIcon = { if (page == "chat") IconButton(onClick={page="home"}) { Icon(Icons.Default.ArrowBack, "Back to screenshot") } }, title = {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     BasaMark(Modifier.size(34.dp)); Text("Basa", fontWeight = FontWeight.Bold, fontSize = 22.sp)
@@ -140,7 +191,7 @@ private fun BasaApp(sharedUri: Uri?, recognize: (Uri, (String?, String?) -> Unit
                     Icon(if (page == "settings") Icons.Default.Close else Icons.Default.Settings, contentDescription = if (page == "settings") "Close settings" else "Settings")
                 }
             }, colors = TopAppBarDefaults.topAppBarColors(containerColor = canvas))
-        }) { pad ->
+        })) { pad ->
             if (page == "settings") SettingsPage(Modifier.padding(pad), provider, apiKey, model, models, loading, configMessage,
                 { next -> provider = next; scope.launch { val p=activity.store.data.first(); apiKey=runCatching{Crypto.decrypt(p[stringPreferencesKey("key_${next.name}")]?: "")}.getOrDefault(""); model=p[stringPreferencesKey("model_${next.name}")]?: ""; models= emptyList() } },
                 { apiKey=it }, { model=it }, { models=it },
@@ -152,8 +203,9 @@ private fun BasaApp(sharedUri: Uri?, recognize: (Uri, (String?, String?) -> Unit
                     scope.launch { sendChat(provider, apiKey, model, ocr, messages.toList(), { loading=it }, { answer, issue -> if(answer!=null) messages.add(Message(false,answer)); if(issue!=null) error=issue }) }
                 }
             }, error)
-            else HomePage(Modifier.padding(pad), image, imageLabel, ocr, scanning, error,
-                { picker.launch("image/*") }, { ocr=it }, { clipboard.setText(AnnotatedString(ocr)) }, { messages.clear(); error=""; page="chat" })
+            else HomePage(Modifier.padding(pad), image, imageLabel, ocr, ocrLines, scanning, error,
+                { picker.launch("image/*") }, { ocr=it }, { clipboard.setText(AnnotatedString(ocr)) },
+                { messages.clear(); error=""; page="chat" }, { page="settings" })
         }
     }
 }
@@ -164,27 +216,92 @@ private fun BasaMark(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun HomePage(modifier: Modifier, image: Uri?, name: String, text: String, scanning: Boolean, error: String, pick: () -> Unit, edit: (String)->Unit, copy: ()->Unit, ask: ()->Unit) {
+@OptIn(ExperimentalMaterial3Api::class)
+private fun HomePage(modifier: Modifier, image: Uri?, name: String, text: String, lines: List<OcrLine>, scanning: Boolean, error: String, pick: () -> Unit, edit: (String)->Unit, copy: ()->Unit, ask: ()->Unit, openSettings: ()->Unit) {
     val context = LocalContext.current
+    val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    var showText by remember { mutableStateOf(false) }
     val bitmap = remember(image) { image?.let { runCatching { android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(context.contentResolver, it)) }.getOrNull() } }
-    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=20.dp, vertical=8.dp), verticalArrangement=Arrangement.spacedBy(16.dp)) {
-        Text("Read anything. Ask anything.", fontSize=24.sp, fontWeight=FontWeight.Bold)
-        Text("Share a screenshot or choose one to extract its text.", color=Color(0xFF586560))
-        Button(onClick=pick, modifier=Modifier.fillMaxWidth().heightIn(min=54.dp), shape=RoundedCornerShape(16.dp)) { Icon(Icons.Default.AddPhotoAlternate, null); Spacer(Modifier.width(8.dp)); Text("Import screenshot") }
-        bitmap?.let { Image(bitmap=it.asImageBitmap(), contentDescription=name, modifier=Modifier.fillMaxWidth().heightIn(max=200.dp).clip(RoundedCornerShape(18.dp))) }
-        if (image != null || scanning || text.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=Alignment.CenterVertically) {
-                Text("Extracted text", fontWeight=FontWeight.SemiBold, fontSize=18.sp)
-                TextButton(onClick=copy, enabled=text.isNotEmpty()) { Icon(Icons.Default.ContentCopy, null, Modifier.size(18.dp)); Spacer(Modifier.width(5.dp)); Text("Copy all") }
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val ratio = bitmap?.let { it.width.toFloat() / it.height.coerceAtLeast(1) } ?: 1f
+        val shownWidth = minOf(maxWidth, maxHeight * ratio)
+        val shownHeight = shownWidth / ratio
+        if (bitmap != null) {
+            Image(bitmap=bitmap.asImageBitmap(), contentDescription=name, contentScale=ContentScale.Fit, modifier=Modifier.fillMaxSize())
+            androidx.compose.foundation.Canvas(Modifier.align(Alignment.Center).width(shownWidth).height(shownHeight)) {
+                lines.forEach { line ->
+                    line.words.forEach { word ->
+                        val left=word.left.toFloat()/bitmap.width*size.width
+                        val top=word.top.toFloat()/bitmap.height*size.height
+                        val right=word.right.toFloat()/bitmap.width*size.width
+                        val bottom=word.bottom.toFloat()/bitmap.height*size.height
+                        drawRoundRect(Color(0x50FFD54F),topLeft=androidx.compose.ui.geometry.Offset(left,top),size=androidx.compose.ui.geometry.Size(right-left,bottom-top),cornerRadius=androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()))
+                    }
+                }
             }
-            if (scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if(error.isNotBlank()) Text(error, color=MaterialTheme.colorScheme.error)
-            OutlinedTextField(value=text, onValueChange=edit, modifier=Modifier.fillMaxWidth().heightIn(min=170.dp), placeholder={ Text(if(scanning) "Scanning screenshot…" else "Extracted text will appear here") }, shape=RoundedCornerShape(16.dp))
-            Button(onClick=ask, enabled=text.isNotBlank(), modifier=Modifier.fillMaxWidth().heightIn(min=54.dp), shape=RoundedCornerShape(16.dp)) { Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(8.dp)); Text("Ask AI about this") }
+            SelectionContainer {
+                Box(Modifier.align(Alignment.Center).width(shownWidth).height(shownHeight)) {
+                    lines.forEach { line ->
+                        val x = shownWidth * (line.left.toFloat()/bitmap.width).coerceIn(0f,1f)
+                        val y = shownHeight * (line.top.toFloat()/bitmap.height).coerceIn(0f,1f)
+                        val w = shownWidth * ((line.right-line.left).toFloat()/bitmap.width).coerceIn(.01f,1f)
+                        val h = shownHeight * ((line.bottom-line.top).toFloat()/bitmap.height).coerceIn(.01f,1f)
+                        val widthPx=with(density){w.toPx()}
+                        val selectableText = buildAnnotatedString {
+                            line.words.forEachIndexed { index, word ->
+                                if (index > 0) {
+                                    val previous = line.words[index - 1]
+                                    val punctuation = word.text.firstOrNull() in listOf(',', '.', ';', ':', '!', '?', ')', ']', '}')
+                                    val gapSource = (word.left - previous.right).coerceAtLeast(0)
+                                    if (!punctuation && gapSource > 0) {
+                                        append(" ")
+                                        val gapPx = widthPx * gapSource.toFloat() / (line.right - line.left).coerceAtLeast(1)
+                                        val defaultSpace = textMeasurer.measure(" ", style=TextStyle(fontSize=10.sp), softWrap=false, maxLines=1).size.width.toFloat()
+                                        val extra = with(density) { (gapPx - defaultSpace).toSp() }
+                                        addStyle(SpanStyle(fontSize=10.sp, letterSpacing=extra), length - 1, length)
+                                    }
+                                }
+                                val start = length
+                                append(word.text)
+                                val wordWidth = shownWidth * ((word.right-word.left).toFloat()/bitmap.width).coerceAtLeast(.001f)
+                                val wordWidthPx = with(density) { wordWidth.toPx() }
+                                val measured = textMeasurer.measure(word.text, style=TextStyle(fontSize=10.sp), softWrap=false, maxLines=1)
+                                val fit = (10f * wordWidthPx / measured.size.width.coerceAtLeast(1)).coerceIn(1f, h.value * 1.5f).sp
+                                addStyle(SpanStyle(fontSize=fit), start, length)
+                            }
+                        }
+                        BasicText(text=selectableText, modifier=Modifier.offset(x,y).width(w).heightIn(min=h), style=TextStyle(color=Color.Transparent,fontSize=h.value.sp,lineHeight=(h.value*1.2f).sp), maxLines=1, softWrap=false)
+                    }
+                }
+            }
+        } else {
+            Column(Modifier.align(Alignment.Center), horizontalAlignment=Alignment.CenterHorizontally, verticalArrangement=Arrangement.spacedBy(14.dp)) {
+                BasaMark(Modifier.size(72.dp)); Text("Share a screenshot to Basa")
+                Button(onClick=pick) { Icon(Icons.Default.AddPhotoAlternate,null); Spacer(Modifier.width(8.dp)); Text("Import screenshot") }
+            }
+        }
+        IconButton(onClick=openSettings,modifier=Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars).padding(8.dp).size(48.dp).background(MaterialTheme.colorScheme.surface.copy(alpha=.92f),RoundedCornerShape(24.dp))) { Icon(Icons.Default.Settings,"Settings") }
+        if(lines.isNotEmpty()) Text("Select highlighted text",Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.statusBars).padding(12.dp).background(MaterialTheme.colorScheme.surface.copy(alpha=.88f),RoundedCornerShape(14.dp)).padding(horizontal=12.dp,vertical=8.dp),color=MaterialTheme.colorScheme.onSurface)
+        Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal=20.dp,vertical=12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+            FilledTonalButton(onClick=pick,modifier=Modifier.weight(1f).heightIn(min=52.dp),shape=RoundedCornerShape(18.dp)) { Icon(Icons.Default.AddPhotoAlternate,null); Spacer(Modifier.width(8.dp)); Text("Import") }
+            Button(onClick={showText=true},modifier=Modifier.weight(1.4f).heightIn(min=52.dp),shape=RoundedCornerShape(18.dp)) { Icon(Icons.Default.Subject,null); Spacer(Modifier.width(8.dp)); Text(if(scanning) "Reading…" else "Extracted text") }
+        }
+        if(scanning) LinearProgressIndicator(Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).fillMaxWidth())
+        if(error.isNotBlank()) Text(error,Modifier.align(Alignment.TopCenter).padding(top=64.dp).background(MaterialTheme.colorScheme.errorContainer,RoundedCornerShape(12.dp)).padding(12.dp),color=MaterialTheme.colorScheme.onErrorContainer)
+        if(showText) ModalBottomSheet(onDismissRequest={showText=false}) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(horizontal=20.dp).padding(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween) { Text("Extracted text",fontWeight=FontWeight.Bold,fontSize=20.sp); TextButton(onClick={showText=false}) { Text("Hide") } }
+                Text("Press and drag over the highlighted text in the image to select it. Android’s Copy toolbar will appear.",color=MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedTextField(value=text,onValueChange=edit,modifier=Modifier.fillMaxWidth().heightIn(min=180.dp,max=360.dp),placeholder={Text(if(scanning) "Reading screenshot…" else "No text found")},shape=RoundedCornerShape(16.dp))
+                Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick=copy,modifier=Modifier.weight(1f).heightIn(min=50.dp),enabled=text.isNotBlank()) { Icon(Icons.Default.ContentCopy,null); Spacer(Modifier.width(7.dp)); Text("Copy all") }
+                    Button(onClick={showText=false; ask()},modifier=Modifier.weight(1f).heightIn(min=50.dp),enabled=text.isNotBlank()) { Icon(Icons.Default.AutoAwesome,null); Spacer(Modifier.width(7.dp)); Text("Ask AI") }
+                }
+            }
         }
     }
 }
-
 @Composable
 private fun ChatPage(modifier: Modifier, messages: List<Message>, input: String, onInput:(String)->Unit, loading:Boolean, copy:(String)->Unit, send:()->Unit, error:String) {
     Column(modifier.fillMaxSize().padding(horizontal=16.dp)) {
